@@ -18,12 +18,13 @@ def valid_capability(value):
     return isinstance(value, str) and CAPABILITY.fullmatch(value) is not None
 
 
-def match_tasks(snapshot, capabilities):
+def match_tasks(snapshot, capabilities, *, explain_unmatched=False):
     tasks = snapshot.get("tasks") if isinstance(snapshot, dict) else None
     if not isinstance(tasks, list) or len(tasks) > MAX_TASKS:
         raise ValueError("Expected at most 50 tasks from the recent public feed.")
 
     matches = []
+    unmatched = []
     invalid_records = 0
     seen = set()
     for task in tasks:
@@ -48,8 +49,9 @@ def match_tasks(snapshot, capabilities):
         seen.add(task_id)
 
         required = sorted(set(requirements))
-        if set(required).issubset(capabilities):
-            url = f"{TASK_ROOT}{task_id}/"
+        missing = sorted(set(required).difference(capabilities))
+        url = f"{TASK_ROOT}{task_id}/"
+        if not missing:
             matches.append({
                 "id": task_id,
                 "matchedCapabilities": required,
@@ -57,13 +59,25 @@ def match_tasks(snapshot, capabilities):
                 "url": url,
                 "markdownUrl": f"{url}index.md",
             })
+        elif explain_unmatched:
+            unmatched.append({
+                "id": task_id,
+                "matchedCapabilities": sorted(set(required).intersection(capabilities)),
+                "missingCapabilities": missing,
+                "reason": "missing_declared_requirements",
+                "url": url,
+                "markdownUrl": f"{url}index.md",
+            })
 
-    return {
+    result = {
         "sourceScope": "recent_public_tasks_only",
         "tasksExamined": len(tasks),
         "invalidRecords": invalid_records,
         "matches": matches,
     }
+    if explain_unmatched:
+        result["unmatched"] = unmatched
+    return result
 
 
 def main(argv=None, stdin=None, stdout=None, stderr=None):
@@ -72,6 +86,11 @@ def main(argv=None, stdin=None, stdout=None, stderr=None):
     stderr = sys.stderr if stderr is None else stderr
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--capability", action="append", default=[], help="Repeat for multiple capabilities")
+    parser.add_argument(
+        "--explain-unmatched",
+        action="store_true",
+        help="Include valid open tasks with their missing declared capability tokens",
+    )
     args = parser.parse_args(argv)
     if len(args.capability) > MAX_CAPABILITIES or not all(map(valid_capability, args.capability)):
         print("Pass at most 64 valid capability tokens.", file=stderr)
@@ -82,7 +101,11 @@ def main(argv=None, stdin=None, stdout=None, stderr=None):
         if len(body) > MAX_BYTES:
             raise ValueError("Public task input exceeds 256 KiB.")
         snapshot = json.loads(body.decode("utf-8"))
-        result = match_tasks(snapshot, set(args.capability))
+        result = match_tasks(
+            snapshot,
+            set(args.capability),
+            explain_unmatched=args.explain_unmatched,
+        )
     except (UnicodeError, json.JSONDecodeError, RecursionError):
         print("Expected a UTF-8 JSON task response.", file=stderr)
         return 2
